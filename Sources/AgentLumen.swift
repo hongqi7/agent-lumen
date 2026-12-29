@@ -61,7 +61,15 @@ struct Session {
     let agent: String
     let light: Light
     let changed: Date
-    var hookKey: String? = nil
+}
+
+// Older hooks could leave an Antigravity file for a structured chat. Check only
+// existence, never open a database or log its name. New structured events write nothing.
+private func hasOrcaConversation(_ id: String) -> Bool {
+    let root = home + "/Library/Application Support/orca/agy-sessions"
+    let fm = FileManager.default
+    guard let folders = try? fm.contentsOfDirectory(atPath: root) else { return false }
+    return folders.contains { fm.fileExists(atPath: "\(root)/\($0)/conversations/\(id).db") }
 }
 
 func readSessions(includeLegacy: Bool) -> [Session] {
@@ -91,8 +99,9 @@ func readSessions(includeLegacy: Bool) -> [Session] {
             if light != .done, !target.conversationDirs.isEmpty,
                now.timeIntervalSince(mtime) > conversationGraceSeconds,
                !target.conversationDirs.contains(where: { fm.fileExists(atPath: "\($0)/\(name.dropFirst(target.arg.count + 1)).db") }) {
+                if hasOrcaConversation(String(name.dropFirst(target.arg.count + 1))) { continue }
                 try? fm.removeItem(atPath: path)
-                lumenLog("conversation deleted, session cleared: \(name)")
+                lumenLog("conversation deleted, session cleared")
                 continue
             }
             if now.timeIntervalSince(mtime) > (light == .attention ? attentionStaleSeconds : staleSeconds) {
@@ -100,7 +109,7 @@ func readSessions(includeLegacy: Bool) -> [Session] {
                 if !target.reportsEnd { continue }
                 light = .done
             }
-            out.append(Session(agent: target.name, light: light, changed: mtime, hookKey: name.lowercased()))
+            out.append(Session(agent: target.name, light: light, changed: mtime))
         }
     }
     return out
@@ -124,58 +133,62 @@ enum OrcaStatus: Error {
     }
 }
 
+struct OrcaPage: RandomAccessCollection {
+    let reports: [OrcaReport]
+    let truncated: Bool
+    var startIndex: Int { reports.startIndex }
+    var endIndex: Int { reports.endIndex }
+    subscript(index: Int) -> OrcaReport { reports[index] }
+}
+
 struct OrcaReport {
     let key: String
     let light: Light
     let started: Int64
+    let paused: Bool
 
-    // Keep only the fields required to track a turn. Never propagate a CLI error or payload.
-    static func decode(_ data: Data) throws -> [OrcaReport] {
+    // Decode only the routing and state fields. A partially initialized row must
+    // not hide the other projects. Provider names are not part of session identity.
+    static func decode(_ data: Data) throws -> OrcaPage {
         typealias Object = [String: Any]
         guard let root = try? JSONSerialization.jsonObject(with: data) as? Object else { throw OrcaStatus.unreadable }
         if root["ok"] as? Bool == false { throw OrcaStatus.unreadable }
         guard root["ok"] as? Bool == true, let result = root["result"] as? Object,
-              let trees = result["worktrees"] as? [Object], let truncated = result["truncated"] as? Bool
+              let trees = result["worktrees"] as? [Any], let truncated = result["truncated"] as? Bool
         else { throw OrcaStatus.unsupported }
-        guard !truncated else { throw OrcaStatus.unreadable }
         var reports = [String: OrcaReport]()
         var duplicates = Set<String>()
-        for tree in trees {
-            guard let agents = tree["agents"] as? [Object], let kind = tree["workspaceKind"] as? String,
-                  let host = tree["hostId"] as? String else { throw OrcaStatus.unsupported }
-            guard host == "local", kind == "git", tree["isArchived"] as? Bool == false,
-                  tree["parentWorktreeId"] is NSNull, tree["parent"] is NSNull,
-                  tree["bot"] == nil, tree["botOwner"] == nil, tree["botHome"] == nil,
-                  tree["botOwned"] as? Bool != true, tree["automationRunId"] == nil,
-                  tree["cliCreated"] == nil, tree["automation"] == nil, tree["automationId"] == nil
-            else { continue }
-            for agent in agents {
-                guard let pane = agent["paneKey"] as? String else { throw OrcaStatus.unsupported }
-                guard pane.hasPrefix("structured-agent-session-"), agent["parentPaneKey"] is NSNull,
+        for case let tree as Object in trees {
+            guard tree["hostId"] as? String == "local", tree["isArchived"] as? Bool == false,
+                  let kind = tree["workspaceKind"] as? String, kind == "git" || kind == "folder-workspace",
+                  tree["repo"] as? String != "Bots", tree["bot"] == nil, tree["botHome"] as? Bool != true,
+                  tree["botOwned"] as? Bool != true, tree["automationCreated"] as? Bool != true,
+                  tree["automationRunId"] == nil, tree["automation"] == nil, tree["automationId"] == nil,
+                  let agents = tree["agents"] as? [Any] else { continue }
+            if let owner = tree["botOwner"], !(owner is NSNull),
+               (owner as? Object)?["released"] as? Bool != true { continue }
+            for case let agent as Object in agents {
+                guard let pane = agent["paneKey"] as? String, agent["parentPaneKey"] is NSNull,
                       agent["botLatestRequest"] == nil, agent["automationId"] == nil,
                       agent["automationRunId"] == nil, agent["automation"] == nil,
-                      agent["restoredParent"] == nil, agent["subagent"] == nil,
+                      agent["restoredParent"] as? Bool != true, agent["subagent"] == nil,
                       let id = agent["orcaSessionId"] as? String, UUID(uuidString: id) != nil,
                       pane.hasPrefix("structured-agent-session-" + id + ":"),
-                      let provider = agent["agentType"] as? String,
-                      let prefix = ["codex": "codex-", "antigravity": "agy-"][provider]
-                else { continue }
-                guard let main = agent["mainAgent"] as? Object, let state = main["state"] as? String,
+                      let main = agent["mainAgent"] as? Object, let state = main["state"] as? String,
                       let started = main["stateStartedAt"] as? Int64, started > 0,
-                      let interrupted = agent["interrupted"] as? Bool else { throw OrcaStatus.unsupported }
-                let key = prefix + id.lowercased()
+                      let interrupted = agent["interrupted"] as? Bool else { continue }
+                let key = id.lowercased()
                 if reports[key] != nil { duplicates.insert(key) }
-                // No confirmed approval discriminator in this schema. In particular, waiting
-                // and blocked are not permission requests. Never infer success from disappearance.
+                let consistent = !interrupted && state == agent["state"] as? String
+                let ongoing = consistent && main["outcome"] == nil
+                let paused = ongoing && (state == "waiting" || state == "blocked")
                 var light = Light.idle
-                if !interrupted, state == agent["state"] as? String {
-                    if state == "working", main["outcome"] == nil { light = .working }
-                    if state == "done", main["outcome"] as? String == "success" { light = .done }
-                }
-                reports[key] = OrcaReport(key: key, light: light, started: started)
+                if ongoing && state == "working" { light = .working }
+                if consistent && state == "done" && main["outcome"] as? String == "success" { light = .done }
+                reports[key] = OrcaReport(key: key, light: light, started: started, paused: paused)
             }
         }
-        return reports.values.filter { !duplicates.contains($0.key) }
+        return OrcaPage(reports: reports.values.filter { !duplicates.contains($0.key) }, truncated: truncated)
     }
 }
 
@@ -183,25 +196,37 @@ struct OrcaSnapshot {
     private struct Entry {
         let started: Int64
         let session: Session
+        var missed = false
     }
     private var entries = [String: Entry]()
-    var active: Bool { entries.values.contains { $0.session.light == .working } }
+    // Idle entries are observed turns paused for a question or a child task.
+    var active: Bool { entries.values.contains { $0.session.light != .done } }
 
-    mutating func accept(_ reports: [OrcaReport], now: Date) {
+    mutating func accept(_ page: OrcaPage, now: Date) {
         var next = [String: Entry]()
-        for report in reports {
+        if page.truncated {
+            // A missing row on a partial page is not a close event. Allow one
+            // more poll, then expire silently rather than keep a stale light.
+            for (key, var entry) in entries where !entry.missed {
+                entry.missed = true
+                next[key] = entry
+            }
+        }
+        for report in page {
             let old = entries[report.key]
+            next.removeValue(forKey: report.key)
+            if let old, report.started < old.started { continue }
             switch report.light {
             case .working:
-                if let old, report.started <= old.started {
-                    next[report.key] = old
-                    continue
-                }
+                if let old, old.started == report.started && old.session.light == .done { continue }
+            case .idle where report.paused:
+                guard let old, old.session.light != .done else { continue }
             case .done:
-                // A done row by itself is history. Only an observed working turn can finish.
-                guard let prior = old, report.started >= prior.started else { continue }
+                guard let prior = old else { continue }
                 if prior.session.light == .done {
-                    if prior.started == report.started { next[report.key] = prior }
+                    if prior.started == report.started {
+                        next[report.key] = Entry(started: prior.started, session: prior.session)
+                    }
                     continue
                 }
             default: continue
@@ -212,18 +237,22 @@ struct OrcaSnapshot {
         entries = next
     }
 
-    mutating func merging(_ hooks: [Session]) -> [Session] {
-        // An exact provider + UUID collision belongs to the hook, including its dismissal clock.
-        for hook in hooks {
-            if let key = hook.hookKey { entries.removeValue(forKey: key) }
-        }
-        return hooks + entries.values.map(\.session)
+    func merging(_ hooks: [Session]) -> [Session] {
+        hooks + entries.values.compactMap { $0.session.light == .idle ? nil : $0.session }
     }
 }
 
 struct OrcaTarget: Equatable {
     let pid: pid_t
     let cli: URL
+
+    static var installed: Bool {
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.stablyai.orca"),
+           FileManager.default.fileExists(atPath: url.path) { return true }
+        return ["/Applications", home + "/Applications"].contains {
+            FileManager.default.fileExists(atPath: $0 + "/Orca.app")
+        }
+    }
 
     static func locate() -> Result<OrcaTarget, OrcaStatus> {
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.stablyai.orca")
@@ -248,7 +277,7 @@ final class OrcaQuery {
         if leader > 0 { kill(-leader, SIGKILL) }
     }
 
-    func run(_ target: OrcaTarget, timeout: TimeInterval = 1.5) throws -> [OrcaReport] {
+    func run(_ target: OrcaTarget, timeout: TimeInterval = 1.5) throws -> OrcaPage {
         let pipe = Pipe()
         let reader = pipe.fileHandleForReading
         let writer = pipe.fileHandleForWriting
@@ -265,7 +294,7 @@ final class OrcaQuery {
               posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0,
               posix_spawn_file_actions_adddup2(&actions, writer.fileDescriptor, STDOUT_FILENO) == 0,
               fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { throw OrcaStatus.unreadable }
-        let args = [target.cli.path, "worktree", "ps", "--json"]
+        let args = [target.cli.path, "worktree", "ps", "--limit", "1000", "--json"]
         var argv = args.map { strdup($0) } + [nil]
         // Do not inherit an agent's remote target, handoff or CLI overrides.
         var env = ["HOME=" + NSHomeDirectory(), "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
@@ -334,7 +363,7 @@ final class OrcaMonitor {
     static func enabled(in defaults: UserDefaults) -> Bool { defaults.bool(forKey: preference) }
     private let queue = DispatchQueue(label: "AgentLumen.Orca", qos: .utility)
     private let locate: () -> Result<OrcaTarget, OrcaStatus>
-    private let query: (OrcaQuery, OrcaTarget) throws -> [OrcaReport]
+    private let query: (OrcaQuery, OrcaTarget) throws -> OrcaPage
     private var target: OrcaTarget?
     private var pending: OrcaQuery?
     private var next = DispatchTime.now()
@@ -343,7 +372,7 @@ final class OrcaMonitor {
     private(set) var status = OrcaStatus.off
 
     init(locate: @escaping () -> Result<OrcaTarget, OrcaStatus> = OrcaTarget.locate,
-         query: @escaping (OrcaQuery, OrcaTarget) throws -> [OrcaReport] = { try $0.run($1) }) {
+         query: @escaping (OrcaQuery, OrcaTarget) throws -> OrcaPage = { try $0.run($1) }) {
         self.locate = locate
         self.query = query
     }
@@ -797,6 +826,19 @@ func installHookScript() throws {
     try? fm.removeItem(atPath: hookPath)
     try fm.copyItem(atPath: src, toPath: hookPath)
     try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hookPath)
+}
+
+func refreshInstalledHooks() {
+    try? installHookScript()   // keep the installed hook in step with this version of the app
+    // and the hooks of connected agents, so an update's new ones reach people who connected earlier
+    for t in targets where t.status == .lumen && hooksOutdated(t) {
+        do {
+            try setHooks(t, install: true)
+            lumenLog("\(t.name): hooks updated")
+        } catch {
+            lumenLog("\(t.name): hooks not updated, \(error)")
+        }
+    }
 }
 
 // MARK: - glow window
@@ -1365,11 +1407,11 @@ struct AgentRow: Identifiable, Equatable {
     let note: String?
     var orcaStatus: OrcaStatus? = nil
 
-    static func orca(enabled: Bool, status: OrcaStatus) -> AgentRow {
-        AgentRow(id: -1, name: "Orca", status: enabled ? .lumen : .off,
+    static func orca(enabled: Bool, status: OrcaStatus, installed: Bool = OrcaTarget.installed) -> AgentRow {
+        AgentRow(id: -1, name: "Orca", status: installed ? (enabled ? .lumen : .off) : .absent,
                  waitingForTrust: false, failed: false,
-                 note: L("只读取已打开的 Orca 中的本地项目主对话。终端仍用原工具钩子。暂不提示原生审批。",
-                         "Reads local project chats while Orca is open. Terminals still use agent hooks. No native approval alerts yet."),
+                 note: L("监测本地项目和文件夹中的主对话，不含机器人、子任务和自动化。开关即时生效，无需重开对话。暂不触发「待确认」蓝灯。终端仍用原工具钩子。",
+                         "Monitors main chats in local projects and folders. Excludes bots, subtasks and automation. Changes take effect immediately. No blue “Needs you” light yet. Terminals still use agent hooks."),
                  orcaStatus: status)
     }
 }
@@ -1473,14 +1515,16 @@ struct InfoButton: View {
             if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
         }
         .popover(isPresented: Binding(get: { hovering || pinned }, set: { if !$0 { hovering = false; pinned = false } }),
-                 arrowEdge: .bottom) {
-            Text(text)
-                .font(.system(size: 12))
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(width: 240, alignment: .leading)
-                .padding(12)
-        }
+                 arrowEdge: .bottom) { helpText }
+    }
+
+    var helpText: some View {
+        Text(text)
+            .font(.system(size: 12))
+            .lineSpacing(3)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(width: 240, alignment: .leading)
+            .padding(12)
     }
 }
 
@@ -2128,16 +2172,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         keyboardSettings.currentPayload = { [weak self] in self?.keyboardPayload() ?? [] }
         keyboardSettings.start()
         refreshLoginItem()
-        try? installHookScript()   // keep the installed hook in step with this version of the app
-        // and the hooks of connected agents, so an update's new ones reach people who connected earlier
-        for t in targets where t.status == .lumen && hooksOutdated(t) {
-            do {
-                try setHooks(t, install: true)
-                lumenLog("\(t.name): hooks updated")
-            } catch {
-                lumenLog("\(t.name): hooks not updated, \(error)")
-            }
-        }
+        refreshInstalledHooks()
         tick()
         // .common: keep polling and animating while the menu is open
         let poll = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }

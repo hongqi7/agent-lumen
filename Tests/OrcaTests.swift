@@ -27,11 +27,12 @@ private func packet(_ rows: [Object], tree: Object = [:]) throws -> Data {
         "result": ["worktrees": [item], "truncated": false]])
 }
 
-private func hook(_ state: String, _ arg: String, id: String = sample) throws {
+private func hook(_ state: String, _ arg: String, id: String = sample, env: [String:String] = [:]) throws {
     let task = Process()
     task.executableURL = URL(fileURLWithPath: "/bin/bash")
-    task.arguments = ["lumen-hook", state, arg]
+    task.arguments = [fm.fileExists(atPath: hookPath) ? hookPath : "lumen-hook", state, arg]
     task.environment = ["HOME": URL(fileURLWithPath: home).path, "PATH": "/usr/bin:/bin"]
+    task.environment?.merge(env) { _, new in new }
     let input = Pipe()
     task.standardInput = input
     task.standardOutput = FileHandle.nullDevice
@@ -49,18 +50,36 @@ private func hooks() -> [Session] { readSessions(includeLegacy: false) }
 private func regression() throws {
     check(targets.count == 8)
     let monitor = OrcaMonitor(locate: { .failure(.stopped) })
+    try fm.createDirectory(atPath: lumenDir, withIntermediateDirectories: true)
+    try Data("exit 2".utf8).write(to: URL(fileURLWithPath: hookPath))
     for t in targets {
         try setHooks(t, install: true)
+        let old = try String(contentsOfFile: t.settings, encoding: .utf8)
+            .replacingOccurrences(of: "working", with: "obsolete")
+        try old.write(toFile: t.settings, atomically: true, encoding: .utf8)
+        check(hooksOutdated(t))
+    }
+    refreshInstalledHooks()
+    check(fm.contentsEqual(atPath: hookPath, andPath: "lumen-hook") && fm.isExecutableFile(atPath: hookPath))
+    for t in targets {
         check(!hooksOutdated(t) && t.status == .lumen)
-        for state in ["working", "attention", "working", "done", "end"] {
-            try hook(state, t.arg)
-            let result = monitor.sessions(enabled: true, hooks: hooks())
-            if state == "end" { check(result.isEmpty) }
-            else { check(result.count == 1 && result[0].agent == t.name && result[0].light == Light(word: state)) }
+        for env in [[:], ["ORCA_PANE_KEY": "terminal"]] {
+            for state in ["working", "attention", "working", "done", "end"] {
+                try hook(state, t.arg, env: env)
+                let reports = hooks()
+                for enabled in [false, true] {
+                    let result = monitor.sessions(enabled: enabled, hooks: reports)
+                    if state == "end" { check(result.isEmpty) }
+                    else { check(result.count == 1 && result[0].agent == t.name && result[0].light == Light(word: state)) }
+                }
+            }
         }
+        try hook("working", t.arg, id: UUID().uuidString, env: ["ORCA_STRUCTURED_SESSION":"1", "ORCA_AGENT_SESSION_ID":sample])
+        check(hooks().isEmpty)
         try setHooks(t, install: false)
         check(t.status != .lumen)
     }
+    print("autoUpgrade=script+8 terminal+standalone=ok off+on=ok structuredHookLeaks=0")
     print("hooks=\(targets.count) install/remove=ok working→attention→working→done→end=ok orca=stopped")
 }
 
@@ -71,8 +90,9 @@ private func unit() throws {
     check(!OrcaMonitor.enabled(in: defaults))
     defaults.set(true, forKey: OrcaMonitor.preference)
     check(OrcaMonitor.enabled(in: UserDefaults(suiteName: domain)!))
-    check(AgentRow.orca(enabled: true, status: .stopped).status == .lumen)
-    check(AgentRow.orca(enabled: false, status: .off).status == .off)
+    check(AgentRow.orca(enabled: true, status: .stopped, installed: true).status == .lumen)
+    check(AgentRow.orca(enabled: false, status: .off, installed: false).status == .absent)
+    check(AgentRow.orca(enabled: false, status: .off, installed: true).status == .off)
     var snapshot = OrcaSnapshot()
     var now = Date()
     func feed(_ rows: [Object], tree: Object = [:]) throws -> [Session] {
@@ -113,24 +133,23 @@ private func unit() throws {
     var terminal = busy
     terminal["paneKey"] = "terminal"
     let parallel = row("working", 101, id: other)
-    try hook("attention", "codex")
-    let dedup = try feed([terminal, busy, parallel])
-    check(dedup.count == 2 && dedup.filter { $0.light == .attention }.count == 1 && dedup.filter { $0.agent == "Orca" }.count == 1)
-    try hook("end", "codex")
-    check(try feed([done, parallel]).map(\.light) == [.working])
+    let terminalID = UUID().uuidString.lowercased()
+    try hook("attention", "codex", id: terminalID, env: ["ORCA_PANE_KEY": "terminal"])
+    let mixed = try feed([terminal, busy, parallel])
+    check(mixed.count == 3 && mixed.filter { $0.light == .attention }.count == 1 && mixed.filter { $0.agent == "Orca" }.count == 2)
+    try hook("end", "codex", id: terminalID)
     check(try feed([busy, parallel]).count == 2)
     check(try feed([terminal]).isEmpty)
     check(try feed([busy, busy]).isEmpty)
     for extra: Object in [["bot": "test"], ["botHome": true], ["botOwner": [:]], ["hostId":"remote"],
-                          ["automationId": "test"], ["cliCreated": true], ["isArchived": true],
-                          ["workspaceKind":"folder-workspace"], ["parentWorktreeId": "test"]] {
+                          ["automationId": "test"], ["automationCreated": true], ["isArchived": true]] {
         check(try feed([busy], tree: extra).isEmpty)
     }
     for extra: Object in [["parentPaneKey": "parent"], ["botLatestRequest": [:]], ["automationId": "test"],
-                          ["agentType": "unknown"], ["interrupted": true], ["restoredParent": true]] {
+                          ["interrupted": true], ["restoredParent": true]] {
         check(try feed([busy.merging(extra) { _, new in new }]).isEmpty)
     }
-    for invalid in [row("waiting", 102), row("blocked", 102), row("done", 103, success: false),
+    for invalid in [row("done", 103, success: false),
                     done.merging(["interrupted": true]) { _, new in new }, row("cancelled", 103)] {
         check(try feed([busy]).count == 1)
         check(try feed([invalid]).isEmpty)
@@ -139,7 +158,7 @@ private func unit() throws {
     check(try feed([busy]).count == 1)
     check(try feed([]).isEmpty)
     check(try feed([done]).isEmpty)
-    print("parallel=ok exactUUID=ok terminal=excluded child/bot/automation=excluded waiting/blocked/cancel/closed=idle")
+    print("parallel=ok terminal+native=ok child/bot/automation=excluded waiting/blocked/cancel/closed=idle")
 }
 
 private func ui() throws {
@@ -149,10 +168,14 @@ private func ui() throws {
     model.onAgentsPage = true
     let states: [OrcaStatus] = [.off, .stopped, .checking, .ready, .missing, .unreadable, .unsupported]
     let style = GlowStyle(light: .working, help: "", onKey: "", keyboardKey: "", levelKey: "", period: 2)
-    for (i, status) in states.enumerated() {
+    for (i, status) in (states + [.off]).enumerated() {
         model.agents = [AgentRow(id: 1, name: "Codex", status: .off, waitingForTrust: false, failed: false, note: nil),
-                        .orca(enabled: status != .off, status: status)]
-        let content = PanelContent(model: model, styles: [style], delays: []).background(Ink.back)
+                        .orca(enabled: status != .off, status: status, installed: i < states.count)]
+        model.absentAgentsOpen = i == states.count
+        let content = VStack(spacing: 4) {
+            PanelContent(model: model, styles: [style], delays: [])
+            if status == .ready, let note = model.agents.last?.note { InfoButton(text: note).helpText }
+        }.background(Ink.back)
         let host = NSHostingView(rootView: content)
         let size = host.fittingSize
         check(size.width == panelWidth && size.height > 100)
@@ -166,11 +189,11 @@ private func ui() throws {
         let png = bitmap.representation(using: .png, properties: [:])!
         check(png.count > 2000)
         if ProcessInfo.processInfo.environment["LUMEN_TEST_RENDER"] == "1" {
-            try png.write(to: URL(fileURLWithPath: "../panel-\(chinese ? "zh" : "en")-\(i).png"))
+            print("PNG-\(chinese ? "zh" : "en")-\(i):\(png.base64EncodedString())")
         }
         window.orderOut(nil)
     }
-    print("offscreen=\(chinese ? "zh" : "en") states=\(states.count) width=\(Int(panelWidth))")
+    print("offscreen=\(chinese ? "zh" : "en") states=\(states.count) absent=expanded width=\(Int(panelWidth))")
 }
 
 private func spin(_ seconds: Double, until: () -> Bool = { false }) {
@@ -179,12 +202,16 @@ private func spin(_ seconds: Double, until: () -> Bool = { false }) {
 }
 
 private func mockCLI(_ mode: String) throws {
-    check(Array(CommandLine.arguments.dropFirst()) == ["worktree", "ps", "--json"])
+    check(Array(CommandLine.arguments.dropFirst()) == ["worktree", "ps", "--limit", "1000", "--json"])
     switch mode {
     case "hang":
         // A shell background child inherits the query process group.
         let script = "sleep 15 & echo $$ $! > probe; wait"
         execlShell(script)
+    case "large", "over":
+        let size = mode == "large" ? 4 : 17
+        let blob = String(repeating: "x", count: size * 1024 * 1024)
+        FileHandle.standardOutput.write(try packet([row("working", 10)], tree: ["preview": blob]))
     case "bad": print("{")
     case "nonzero": exit(7)
     case "unsupported": print("{}")
@@ -213,10 +240,14 @@ private func mock() throws {
     let empty = try target("empty")
     check(try OrcaQuery().run(empty).isEmpty)
     check(try OrcaQuery().run(busy).map(\.light) == [.working])
-    for fixture in [invalid, try target("unsupported"), try target("nonzero"), try target("blank")] {
+    let largeStart = Date()
+    check(try OrcaQuery().run(target("large")).map(\.light) == [.working])
+    print("sizeMiB=4 elapsedMs=\(Int(-largeStart.timeIntervalSinceNow * 1000))")
+    for fixture in [invalid, try target("over"), try target("unsupported"), try target("nonzero"), try target("blank")] {
         do { _ = try OrcaQuery().run(fixture); check(false) }
         catch let error as OrcaStatus { check(error == (fixture.cli.lastPathComponent == "unsupported" ? .unsupported : .unreadable)) }
     }
+    print("sizeMiB=17 rejected=ok")
     check(mkfifo("probe", 0o600) == 0)
     let fd = open("probe", O_RDONLY | O_NONBLOCK)
     check(fd >= 0)
@@ -328,14 +359,18 @@ private func live() throws {
 }
 
 func runTests() {
+    guard CommandLine.arguments.count > 1 else { exit(2) }
     do {
         if CommandLine.arguments[1] == "worktree" {
             try mockCLI(URL(fileURLWithPath: CommandLine.arguments[0]).lastPathComponent)
             return
         }
         check(home == "sandbox" && fm.fileExists(atPath: home))
+        check(ProcessInfo.processInfo.environment["HOME"].map {
+            URL(fileURLWithPath: $0).resolvingSymlinksInPath() == URL(fileURLWithPath: "user").resolvingSymlinksInPath()
+        } == true)
         switch CommandLine.arguments[1] {
-        case "--unit": try unit()
+        case "--unit": try probes(); try unit()
         case "--ui": try ui()
         case "--hooks": try regression()
         case "--mock": try mock()
@@ -349,4 +384,173 @@ func runTests() {
         print("FAIL error=\((error as NSError).code)")
         exit(1)
     }
+}
+
+// Adversarial cases from the first independent audit. No captured payloads.
+private func probes() throws {
+    var failures = 0
+    func probe(_ label: String, _ passed: Bool, _ count: Int) {
+        print("probe=\(label) pass=\(passed) count=\(count)")
+        if !passed { failures += 1 }
+    }
+    let busy = row("working", 100)
+    let done = row("done", 120)
+    let userTrees: [(String, Object)] = [
+        ("2-folder", ["workspaceKind": "folder-workspace", "repo": "Project"]),
+        ("3-branch", ["parentWorktreeId": "parent", "parent": ["kind": "git"]]),
+        ("3-cli", ["cliCreated": true]), ("3-released", ["botOwner": ["released": true]])]
+    for (label, tree) in userTrees {
+        var snap = OrcaSnapshot()
+        snap.accept(try OrcaReport.decode(packet([busy], tree: tree)), now: Date())
+        let working = snap.merging([]).map(\.light)
+        snap.accept(try OrcaReport.decode(packet([done], tree: tree)), now: Date())
+        probe(label, working == [.working] && snap.merging([]).map(\.light) == [.done], working.count)
+    }
+    var covered = 0
+    for provider in ["claude", "dsh", "gemini", "opencode2", "pi", "omp", "future"] {
+        var snap = OrcaSnapshot()
+        var lights = [Light]()
+        for var item in [busy, done] {
+            item["agentType"] = provider
+            snap.accept(try OrcaReport.decode(packet([item])), now: Date())
+            lights += snap.merging([]).map(\.light)
+        }
+        if lights == [.working, .done] { covered += 1 }
+    }
+    probe("4-provider", covered == 7, covered)
+    for (name, tree) in [("automation", ["automationCreated": true] as Object),
+                         ("bot-repo", ["repo":"Bots", "workspaceKind":"folder-workspace"]),
+                         ("bot", ["bot": "bot"]), ("bot-home", ["botHome": true])] {
+        var snap = OrcaSnapshot()
+        var leaks = 0
+        for item in [busy, done] {
+            snap.accept(try OrcaReport.decode(packet([item], tree: tree)), now: Date())
+            leaks += snap.merging([]).count
+        }
+        probe("5-" + name, leaks == 0, leaks)
+    }
+
+    let engine = UUID().uuidString.lowercased()
+    check(engine != sample)
+    let native = ["ORCA_STRUCTURED_SESSION": "1", "ORCA_AGENT_SESSION_ID": sample]
+    var snap = OrcaSnapshot()
+    func poll(_ item: Object, at now: Date) throws {
+        var agy = item
+        agy["agentType"] = "antigravity"
+        snap.accept(try OrcaReport.decode(packet([agy])), now: now)
+    }
+    try hook("working", "agy", id: engine, env: native)
+    try poll(busy, at: Date())
+    let first = snap.merging(hooks())
+    probe("6A-sources", first.map(\.light) == [.working], first.count)
+    try hook("done", "agy", id: engine, env: native)
+    let before = snap.merging(hooks())
+    probe("6B-beforePoll", before.count == 1, before.count)
+    var watch = DoneWatch()
+    let early = before.filter { $0.light == .done }.map(\.changed).max()
+    if let early { watch.seenThrough = early }
+    try poll(done, at: Date().addingTimeInterval(1.2))
+    let completed = snap.merging(hooks()).filter { $0.light == .done }
+    let latest = completed.map(\.changed).max()
+    let shown = watch.stillOn(newest: latest, delay: -1, idleFor: 0)
+    if let latest { watch.seenThrough = latest }
+    try poll(done, at: Date().addingTimeInterval(3))
+    let repeated = snap.merging(hooks()).map(\.changed).max()
+    let relit = watch.stillOn(newest: repeated, delay: -1, idleFor: 0)
+    probe("6C-dismiss", completed.count == 1 && shown == (early == nil) && !relit, completed.count)
+    try hook("end", "agy", id: engine, env: native)
+
+    // A pre-upgrade hook may already have written the engine's file.
+    let db = home + "/Library/Application Support/orca/agy-sessions/fixture/conversations"
+    try fm.createDirectory(atPath: db, withIntermediateDirectories: true)
+    check(fm.createFile(atPath: db + "/" + engine + ".db", contents: Data()))
+    try hook("working", "agy", id: engine)
+    let path = lumenSessions + "/agy-" + engine
+    try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-16)], ofItemAtPath: path)
+    try poll(row("working", 130), at: Date().addingTimeInterval(16))
+    let surviving = snap.merging(hooks())
+    let exists = fm.fileExists(atPath: path)
+    probe("6D-liveDB", exists && surviving.map(\.light) == [.working], exists ? 1 : 0)
+    try hook("end", "agy", id: engine)
+    for id in ["bot-group-member-" + UUID().uuidString, UUID().uuidString.lowercased()] {
+        var env = native
+        env["ORCA_AGENT_SESSION_ID"] = id
+        var leaks = 0
+        var child = OrcaSnapshot()
+        for item in ["working","done"] {
+            try hook(item, "codex", id: engine, env: env)
+            var record = row(item, item == "working" ? 100 : 120, id: id)
+            if !id.hasPrefix("bot-") { record["parentPaneKey"] = "parent" }
+            child.accept(try OrcaReport.decode(packet([record])), now: Date())
+            leaks += child.merging(hooks()).count
+        }
+        try hook("end", "codex", id: engine, env: env)
+        probe(id.hasPrefix("bot-") ? "6E-bot" : "6E-child", leaks == 0, leaks)
+    }
+    for scenario in ["7A-truncated", "7B-archive", "7C-initializing"] {
+        var partial = row("working", 100, id: UUID().uuidString)
+        partial.removeValue(forKey: "mainAgent")
+        let rows = scenario == "7C-initializing" ? [busy, partial] : [busy]
+        var trees: [Object] = [["workspaceKind":"git", "hostId":"local", "isArchived":false,
+                                "parentWorktreeId": NSNull(), "parent":NSNull(), "agents":rows]]
+        if scenario == "7B-archive" { trees.append(["workspaceKind":"git", "isArchived":true, "agents":[]]) }
+        let truncated = scenario == "7A-truncated"
+        if truncated {
+            trees += Array(repeating: ["workspaceKind":"git", "hostId":"local","agents":[],"isArchived":false], count: 199)
+        }
+        let data = try JSONSerialization.data(withJSONObject: ["ok":true, "result":["worktrees":trees,
+            "totalCount":truncated ? 201 : trees.count, "truncated":truncated]])
+        let lights = try? OrcaReport.decode(data).map(\.light)
+        probe(scenario, lights == [.working], lights?.count ?? -1)
+    }
+    for pause in ["waiting", "blocked"] {
+        var paused = OrcaSnapshot()
+        var lights = [Light]()
+        var active = false
+        for item in [busy, row(pause, 110), done] {
+            paused.accept(try OrcaReport.decode(packet([item])), now: Date())
+            lights += paused.merging([]).map(\.light)
+            if item["state"] as? String == pause { active = paused.active }
+        }
+        probe("8-" + pause, active && lights == [.working, .done], lights.count)
+    }
+    var partial = OrcaSnapshot()
+    let full = try OrcaReport.decode(packet([busy]))
+    partial.accept(full, now: Date())
+    let omitted = OrcaPage(reports: [], truncated: true)
+    partial.accept(omitted, now: Date())
+    check(partial.merging([]).map(\.light) == [.working])
+    partial.accept(omitted, now: Date())
+    check(partial.merging([]).isEmpty)
+    partial.accept(try OrcaReport.decode(packet([done])), now: Date())
+    check(partial.merging([]).isEmpty)
+
+    for pause in ["waiting", "blocked"] {
+        var test = OrcaSnapshot()
+        let waiting = try OrcaReport.decode(packet([row(pause, 110)]))
+        let success = try OrcaReport.decode(packet([done]))
+        test.accept(waiting, now: Date())
+        test.accept(success, now: Date())
+        check(test.merging([]).isEmpty)
+        for reason in ["cancelled", "failed", "interrupted"] {
+            test.accept(full, now: Date())
+            test.accept(waiting, now: Date())
+            var failed = row("done", 115)
+            failed["mainAgent"] = ["state": "done", "outcome": reason, "stateStartedAt": 115]
+            if reason == "interrupted" { failed["interrupted"] = true }
+            test.accept(try OrcaReport.decode(packet([failed])), now: Date())
+            check(test.merging([]).isEmpty)
+            test.accept(success, now: Date())
+            check(test.merging([]).isEmpty)
+        }
+        test.accept(full, now: Date())
+        test.accept(waiting, now: Date())
+        test.accept(success, now: Date())
+        let stamp = test.merging([]).first?.changed
+        test.accept(success, now: Date().addingTimeInterval(1))
+        check(stamp != nil && stamp == test.merging([]).first?.changed)
+    }
+    print("partialGrace=ok pauseHistory=dark pauseFailures=dark repeatDone=stable")
+    print("probeFailures=\(failures)")
+    check(failures == 0)
 }

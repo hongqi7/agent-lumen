@@ -13,7 +13,7 @@ input=$(cat)
 
 event=""
 if [ "$agent" = agy ]; then
-    event=$(grep -Eo '(^|[,{[:space:]])"hookEventName"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$input" | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+    event=$(printf '%s' "$input" | grep -Eo '(^|[,{[:space:]])"hookEventName"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
 fi
 
 reply() {
@@ -25,6 +25,12 @@ reply() {
     fi
     exit 0
 }
+
+# Structured chats, including workers, use the Orca monitor exclusively. Their engine
+# IDs are unrelated to Orca IDs. A terminal pane alone must never suppress a hook.
+if [ "${ORCA_STRUCTURED_SESSION:-}" = 1 ]; then
+    reply
+fi
 
 # Match only unescaped JSON keys so quoted text inside tool args or user input can't spoof an id.
 if [ "$agent" = agy ]; then
