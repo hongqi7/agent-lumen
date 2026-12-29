@@ -5,7 +5,6 @@
 # in hook protocols exit code 2 means "block", so every path exits 0.
 
 DIR="$HOME/.agent-lumen/sessions"
-mkdir -p "$DIR"
 
 state="$1"
 agent="$2"
@@ -32,36 +31,70 @@ if [ "${ORCA_STRUCTURED_SESSION:-}" = 1 ]; then
     reply
 fi
 
+[ -n "${AGENT_LUMEN_SKIP:-}" ] && reply
+mkdir -p "$DIR"
+
 # Match only unescaped JSON keys so quoted text inside tool args or user input can't spoof an id.
 if [ "$agent" = agy ]; then
-    sid=$(grep -Eo '(^|[,{[:space:]])"conversationId"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$input" | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
-    [ -z "$sid" ] && sid=$(grep -Eo '(^|[,{[:space:]])"session_id"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$input" | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+    sid=$(printf '%s' "$input" | grep -Eo '(^|[,{[:space:]])"conversationId"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+    [ -z "$sid" ] && sid=$(printf '%s' "$input" | grep -Eo '(^|[,{[:space:]])"session_id"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
 else
-    sid=$(grep -Eo '(^|[,{[:space:]])"session_id"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$input" | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
-    [ -z "$sid" ] && sid=$(grep -Eo '(^|[,{[:space:]])"conversationId"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$input" | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+    sid=$(printf '%s' "$input" | grep -Eo '(^|[,{[:space:]])"session_id"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+    [ -z "$sid" ] && sid=$(printf '%s' "$input" | grep -Eo '(^|[,{[:space:]])"conversationId"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
 fi
 
 if [ -z "$sid" ]; then
-    printf '%s lumen-hook: dropped "%s" from %s, no session id; payload: %s\n' \
-        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$state" "${agent:-?}" "$(printf '%s' "$input" | head -c 300)" \
-        >> "$HOME/.agent-lumen/lumen.log" 2>/dev/null
+    printf '%s\n' 'lumen-hook: ignored event without session ID' >> "$HOME/.agent-lumen/lumen.log" 2>/dev/null
     reply
 fi
+raw_sid=${sid//\//_}
 [ -n "$agent" ] && sid="$agent-$sid"
 sid=${sid//\//_}
 
-# Antigravity fires Stop on user cancellation and when pausing for background tasks/subagents:
-# cancelling returns to idle; unfinished background work stays orange instead of flashing green early.
+# Late routing information must also retire any earlier working state.
+ignore_child() {
+    rm -f "$DIR/$sid"
+    reply
+}
+
+# Antigravity runs global hooks for internal subagents (invoke_subagent, run_workflow, swarm) too,
+# each with its own child conversationId. Top-level chats in variants with presence/ always create
+# presence/<id>.lock at birth, whereas internal subagents never do: ignore them so child completions
+# don't flash green while the parent conversation is still working.
+if [ "$agent" = agy ]; then
+    tpath=$(printf '%s' "$input" | grep -Eo '(^|[,{[:space:]])"transcriptPath"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/' | sed 's@\\/@/@g')
+    agy_variant=""
+    for v in antigravity-cli antigravity-acp antigravity-ide antigravity; do
+        case "$tpath" in
+            *"/.gemini/$v/"*) agy_variant="$v"; break ;;
+        esac
+    done
+    if [ -z "$agy_variant" ]; then
+        for v in antigravity-cli antigravity-acp antigravity-ide antigravity; do
+            if [ -e "$HOME/.gemini/$v/conversations/$raw_sid.db" ]; then
+                agy_variant="$v"; break
+            fi
+        done
+    fi
+    if [ -n "$agy_variant" ] && [ -d "$HOME/.gemini/$agy_variant/presence" ] && [ ! -e "$HOME/.gemini/$agy_variant/presence/$raw_sid.lock" ]; then
+        ignore_child
+    fi
+fi
+
+# Antigravity fires Stop on user cancellation, internal subagent finish (TERMINAL_STEP_TYPE),
+# and when pausing for background tasks/subagents (fullyIdle: false):
+# cancelling or subagent exit clears state; unfinished background work stays orange instead of flashing green early.
 if [ "$agent" = agy ] && [ "$state" = done ]; then
-    if grep -Eq '(^|[,{[:space:]])"terminationReason"[[:space:]]*:[[:space:]]*"USER_CANCELED"' <<<"$input"; then
+    if printf '%s' "$input" | grep -Eq '(^|[,{[:space:]])"terminationReason"[[:space:]]*:[[:space:]]*"(USER_CANCELED|TERMINAL_STEP_TYPE)"'; then
         state=end
-    elif grep -Eq '(^|[,{[:space:]])"fullyIdle"[[:space:]]*:[[:space:]]*false([,}[:space:]]|$)' <<<"$input"; then
+    elif printf '%s' "$input" | grep -Eq '(^|[,{[:space:]])"fullyIdle"[[:space:]]*:[[:space:]]*false([,}[:space:]]|$)'; then
         state=working
     fi
 fi
 
 # Agents without SessionEnd: record the owning process while busy so a quit/crash clears the state at once.
-# Antigravity omits pid on 'done' so one-shot `agy -p` jobs keep their green light after the CLI exits.
+# Antigravity omits pid on 'done' so one-shot `agy -p` jobs keep their green light after the CLI exits,
+# and ignores batch OCR / agent-spawned `agy -p` workers (`pdf2md`, `all2md`, or CLI inside Desktop tool calls).
 pid=""
 if [ "$agent" = zcode ]; then
     p=$PPID
@@ -73,13 +106,32 @@ if [ "$agent" = zcode ]; then
         esac
         p=$ppid
     done
-elif [ "$agent" = agy ] && { [ "$state" = working ] || [ "$state" = attention ]; }; then
+elif [ "$agent" = agy ]; then
+    # Match only executables or interpreter script names, not prompt arguments.
     p=$PPID
     while [ "${p:-0}" -gt 1 ]; do
-        read -r ppid cmd <<<"$(ps -o ppid=,command= -p "$p" 2>/dev/null)"
-        case "$cmd" in
-            *lumen-hook*) ;;
-            *Antigravity*|*antigravity*|*/agy\ *|*/agy|agy\ *|agy|*agy_acp*) pid=$p; break ;;
+        read -r ppid exe < <(ps -ww -o ppid=,comm= -p "$p" 2>/dev/null) || break
+        name=${exe##*/}
+        case "$name" in
+            sh|bash|zsh|python|python[23]*|node|ruby)
+                read -r _ script _ < <(ps -ww -o command= -p "$p" 2>/dev/null)
+                case "$script" in -*) name="" ;; *) name=${script##*/} ;; esac ;;
+        esac
+        case "$name" in
+            pdf2md|pdf2md.py|pdf2md.sh|all2md|all2md.py|all2md.sh) ignore_child ;;
+            language_server|language_server_*)
+                args=$(ps -ww -o command= -p "$p" 2>/dev/null)
+                case " $args " in
+                    *" --app_data_dir antigravity "*|*" --app_data_dir=antigravity "*)
+                        [ "$agy_variant" = antigravity-cli ] && ignore_child ;;
+                    *) name="" ;;
+                esac ;;
+        esac
+        case "$name" in
+            Antigravity|antigravity|agy|agy_acp|language_server|language_server_*)
+                if [ -z "$pid" ] && { [ "$state" = working ] || [ "$state" = attention ]; }; then
+                    pid=$p
+                fi ;;
         esac
         p=$ppid
     done

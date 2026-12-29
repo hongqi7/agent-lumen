@@ -79,6 +79,7 @@ private func regression() throws {
         try setHooks(t, install: false)
         check(t.status != .lumen)
     }
+    try routingCases()
     print("autoUpgrade=script+8 terminal+standalone=ok off+on=ok structuredHookLeaks=0")
     print("hooks=\(targets.count) install/remove=ok working→attention→working→done→end=ok orca=stopped")
 }
@@ -87,6 +88,7 @@ private func unit() throws {
     let domain = "AgentLumenTests." + UUID().uuidString
     let defaults = UserDefaults(suiteName: domain)!
     defer { defaults.removePersistentDomain(forName: domain) }
+    try completionCases(defaults)
     check(!OrcaMonitor.enabled(in: defaults))
     defaults.set(true, forKey: OrcaMonitor.preference)
     check(OrcaMonitor.enabled(in: UserDefaults(suiteName: domain)!))
@@ -164,17 +166,26 @@ private func unit() throws {
 private func ui() throws {
     _ = NSApplication.shared
     NSApp.setActivationPolicy(.prohibited)
+    UserDefaults.standard.register(defaults: ["glowDone": true, "keyboardDone": true, "levelDone": 0.35,
+                                              "doneScreenDelay": 8.0, "doneKeyboardDelay": -1.0])
     let model = PanelModel()
     model.onAgentsPage = true
     let states: [OrcaStatus] = [.off, .stopped, .checking, .ready, .missing, .unreadable, .unsupported]
-    let style = GlowStyle(light: .working, help: "", onKey: "", keyboardKey: "", levelKey: "", period: 2)
-    for (i, status) in (states + [.off]).enumerated() {
+    for (i, status) in (states + [.off, .ready]).enumerated() {
+        model.onAgentsPage = i <= states.count
+        if !model.onAgentsPage {
+            model.selected = .done
+            model.doneOnScreen = true
+            model.doneOnKeyboard = true
+            model.keyboardName = "Air60 V2"
+        }
         model.agents = [AgentRow(id: 1, name: "Codex", status: .off, waitingForTrust: false, failed: false, note: nil),
-                        .orca(enabled: status != .off, status: status, installed: i < states.count)]
+                        .orca(enabled: status != .off, status: status, installed: i != states.count)]
         model.absentAgentsOpen = i == states.count
         let content = VStack(spacing: 4) {
-            PanelContent(model: model, styles: [style], delays: [])
-            if status == .ready, let note = model.agents.last?.note { InfoButton(text: note).helpText }
+            if status == .off && i == 0 { InfoButton(text: completionHelp).helpText }
+            PanelContent(model: model, styles: AppDelegate.panelStyles, delays: AppDelegate.panelDelays)
+            if model.onAgentsPage && status == .ready, let note = model.agents.last?.note { InfoButton(text: note).helpText }
         }.background(Ink.back)
         let host = NSHostingView(rootView: content)
         let size = host.fittingSize
@@ -193,7 +204,7 @@ private func ui() throws {
         }
         window.orderOut(nil)
     }
-    print("offscreen=\(chinese ? "zh" : "en") states=\(states.count) absent=expanded width=\(Int(panelWidth))")
+    print("offscreen=\(chinese ? "zh" : "en") states=\(states.count) absent=expanded donePanel=ok width=\(Int(panelWidth))")
 }
 
 private func spin(_ seconds: Double, until: () -> Bool = { false }) {
@@ -553,4 +564,224 @@ private func probes() throws {
     print("partialGrace=ok pauseHistory=dark pauseFailures=dark repeatDone=stable")
     print("probeFailures=\(failures)")
     check(failures == 0)
+}
+
+private func completionCases(_ prefs: UserDefaults) throws {
+    for key in ["glowAttention", "glowWorking", "glowDone", "keyboardAttention", "keyboardWorking", "keyboardDone"] {
+        prefs.set(true, forKey: key)
+    }
+    let origin = Date()
+    let job = Session(agent: "Codex", light: .working, changed: origin)
+    let blue = Session(agent: "Codex", light: .attention, changed: origin)
+    let done = Session(agent: "Orca", light: .done, changed: origin)
+    let older = Session(agent: "Codex", light: .done, changed: origin.addingTimeInterval(-6))
+    var lights = LightCoordinator()
+    func step(_ items: [Session], _ seconds: Double, idle: Double = 0, display: Bool = true, connected: Bool = true) {
+        lights.update(items, defaults: prefs, hasScreen: display, hasKeyboard: connected,
+                      idleFor: idle, now: origin.addingTimeInterval(seconds))
+    }
+    func reset(_ screen: Double, _ keyboard: Double) {
+        lights = LightCoordinator()
+        prefs.set(screen, forKey: "doneScreenDelay")
+        prefs.set(keyboard, forKey: "doneKeyboardDelay")
+    }
+    reset(0, -1)
+    lights.baseline([older], now: origin)
+    step([older], 0)
+    check(lights.menu == .idle && lights.keys == .idle && lights.glow == .idle)
+    lights.baseline([done], now: origin.addingTimeInterval(5))
+    step([job, done, blue], 5)
+    check(lights.menu == .attention && lights.glow == .attention && lights.keys == .attention)
+    step([job, done], 6)
+    check(lights.menu == .done && lights.glow == .done && lights.keys == .done)
+    step([job, done], 60, idle: 80)
+    check(lights.glow == .done && lights.keys == .done)
+    step([job, done], 61)
+    step([job, done], 64)
+    check(lights.menu == .done && lights.glow == .working && lights.keys == .done)
+    step([job, done], 69)
+    check(lights.menu == .working && lights.glow == .working && lights.keys == .working)
+    step([done], 70)
+    check(lights.menu == .idle && lights.glow == .idle && lights.keys == .idle)
+    reset(-1, 30)
+    step([done, job], 0)
+    step([done, job], 1)
+    step([done, job], 10)
+    check(lights.glow == .done)
+    step([done, job], 31)
+    check(lights.menu == .working)
+    reset(0, 0)
+    prefs.set(false, forKey: "keyboardWorking")
+    prefs.set(false, forKey: "glowWorking")
+    step([job, done], 0)
+    step([job, done], 1)
+    check(lights.top == .done && lights.glow == .done)
+    step([job, done], 4)
+    check(lights.top == .idle && lights.glow == .idle && lights.menu == .working)
+    reset(-1, -1)
+    step([done], 0)
+    lights.dismiss(keyboardOnly: false)
+    step([done], 1)
+    check(lights.glow == .idle && lights.top == .done && lights.menu == .done)
+    step([done], 2, connected: false)
+    step([done], 3)
+    check(lights.menu == .idle && lights.top == .idle)
+    reset(-1, -1)
+    step([older, done], 0)
+    step([blue, older], 1)
+    step([older], 2)
+    check(lights.menu == .idle)
+    step([], 3)
+    step([done], 4)
+    check(lights.menu == .idle)
+    reset(-1, -1)
+    prefs.set(false, forKey: "glowDone")
+    prefs.set(false, forKey: "keyboardDone")
+    step([done], 0, idle: 500)
+    check(lights.menu == .done && lights.glow == .idle && lights.keys == .idle)
+    step([done], 7, idle: 500)
+    check(lights.menu == .done)
+    step([done], 8, idle: 500)
+    check(lights.menu == .idle)
+    reset(-1, -1)
+    prefs.set(true, forKey: "keyboardKeysBreathe")
+    step([done], 0, display: false)
+    check(lights.menu == .done && lights.top == .idle && lights.keys == .done)
+    lights.dismiss(keyboardOnly: true)
+    step([done], 1, display: false)
+    check(lights.menu == .idle)
+    reset(-1, -1)
+    prefs.set(true, forKey: "glowDone")
+    var snapshot = OrcaSnapshot()
+    snapshot.accept(try OrcaReport.decode(packet([row("working", 1)])), now: origin)
+    let page = try OrcaReport.decode(packet([row("done", 2)]))
+    snapshot.accept(page, now: origin)
+    step(snapshot.merging([]), 0)
+    check(lights.menu == .done)
+    lights.dismiss(keyboardOnly: true)
+    snapshot.accept(page, now: origin.addingTimeInterval(4))
+    step(snapshot.merging([]), 4)
+    check(lights.glow == .done && lights.keys == .idle)
+    lights.dismiss(keyboardOnly: false)
+    snapshot.accept(page, now: origin.addingTimeInterval(8))
+    step(snapshot.merging([]), 8)
+    check(lights.menu == .idle)
+    print("baseline5/blue/parallel/away/orangeDisabled/delay3+8+30/idle/dismiss/late/disconnect/menuOnly8=ok")
+}
+
+private func routingCases() throws {
+    let id = UUID().uuidString.lowercased()
+    let marker = lumenSessions + "/agy-" + id
+    let log = lumenDir + "/lumen.log"
+    let pane = ["ORCA_PANE_KEY": "pane"]
+    let cli = home + "/.gemini/antigravity-cli"
+    func send(_ state: String, _ fields: Object = [:], env: [String: String] = [:],
+              args: [String] = [], omitID: Bool = false) throws {
+        let task = Process(), input = Pipe(), output = Pipe()
+        task.executableURL = URL(fileURLWithPath: "/bin/bash")
+        task.arguments = args + [hookPath, state, "agy"]
+        task.environment = ["HOME": URL(fileURLWithPath: home).path, "PATH": "/usr/bin:/bin"].merging(env) { _, new in new }
+        var values = fields
+        if !omitID { values["conversationId"] = id }
+        values["prompt"] = canary
+        task.standardInput = input
+        task.standardOutput = output
+        task.standardError = FileHandle.nullDevice
+        try task.run()
+        input.fileHandleForWriting.write(try JSONSerialization.data(withJSONObject: values))
+        input.fileHandleForWriting.closeFile()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        check(task.terminationStatus == 0)
+        let reply = try JSONSerialization.jsonObject(with: data) as? [String:String]
+        if let event = fields["hookEventName"] as? String, ["PreToolUse", "Stop"].contains(event) {
+            check(reply == ["decision":"allow"])
+        }
+    }
+    let before = fm.contents(atPath: log)
+    for env in [["ORCA_STRUCTURED_SESSION":"1"], ["AGENT_LUMEN_SKIP":"1"],
+                ["ORCA_STRUCTURED_SESSION":"1", "ORCA_PANE_KEY":"pane","AGENT_LUMEN_SKIP":"1"]] {
+        try send("attention", ["hookEventName":"PreToolUse"], env: env)
+        try send("done", ["hookEventName":"Stop"], env: env, omitID: true)
+        check(!fm.fileExists(atPath: marker) && fm.contents(atPath: log) == before)
+    }
+    try send("done", ["hookEventName":"Stop"], omitID: true)
+    check(fm.contents(atPath: log) != before)
+    func age(_ seconds: Double) throws {
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-seconds)], ofItemAtPath: marker)
+    }
+    for variant in ["antigravity-cli","antigravity-acp","antigravity-ide","antigravity"] {
+        let root = home + "/.gemini/" + variant
+        let db = root + "/conversations/" + id + ".db"
+        let lock = root + "/presence/" + id + ".lock"
+        let transcript: Object = ["transcriptPath": root + "/transcript", "hookEventName": "Stop"]
+        try fm.createDirectory(atPath: root + "/conversations", withIntermediateDirectories: true)
+        check(fm.createFile(atPath: db, contents: Data()))
+        try send("working", env: pane)
+        check(hooks().map(\.light) == [.working])
+        try fm.createDirectory(atPath: root + "/presence", withIntermediateDirectories: true)
+        try send("done", transcript, env: pane)
+        check(!fm.fileExists(atPath: marker))
+        try send("working")
+        check(!fm.fileExists(atPath: marker))
+        check(fm.createFile(atPath: lock, contents: Data()))
+        try send("done", ["fullyIdle":false, "hookEventName":"Stop"])
+        check(hooks().map(\.light) == [.working])
+        try send("done", ["terminationReason":"TERMINAL_STEP_TYPE", "hookEventName":"Stop"])
+        check(hooks().isEmpty)
+        try send("done", transcript)
+        check(hooks().map(\.light) == [.done])
+        try fm.removeItem(atPath: lock)
+        try age(1)
+        check(hooks().count == 1)
+        try age(3)
+        check(hooks().isEmpty && !fm.fileExists(atPath: marker))
+        try fm.removeItem(atPath: db)
+        try send("working", transcript)
+        check(!fm.fileExists(atPath: marker))
+        try fm.removeItem(atPath: root)
+    }
+    try send("working")
+    try age(14)
+    check(hooks().count == 1)
+    try age(16)
+    check(hooks().isEmpty && !fm.fileExists(atPath: marker))
+    try send("done")
+    try age(16)
+    check(hooks().map(\.light) == [.done])
+    try send("done", ["terminationReason":"USER_CANCELED", "hookEventName":"Stop"])
+    check(hooks().isEmpty)
+
+    // Real Bash ancestors. Keep each wrapper alive until the hook has returned.
+    for name in ["pdf2md", "all2md", "agy", "language_server", "ordinary"] {
+        let script = """
+        if [[ $1 == --app_data_dir ]]; then shift 2; fi
+        if [[ $1 == --prompt ]]; then shift 2; fi
+        echo $$ > \(name).pid
+        /bin/bash "$@"
+        exit $?
+        """
+        try script.write(toFile: name, atomically: true, encoding: .utf8)
+    }
+    for tool in ["pdf2md","all2md"] {
+        try send("working", args: [tool, "agy"])
+        check(!fm.fileExists(atPath: marker))
+        try send("working")
+        try send("done", ["hookEventName":"Stop"], args: [tool, "agy"])
+        check(!fm.fileExists(atPath: marker))
+    }
+    let server = ["language_server", "--app_data_dir", "antigravity", "agy"]
+    try send("working", ["transcriptPath":cli + "/x"], args: server)
+    check(!fm.fileExists(atPath: marker))
+    try send("working", ["transcriptPath":home + "/.gemini/antigravity/x"], args: server)
+    let saved = try String(contentsOfFile: marker, encoding: .utf8)
+    let inner = try String(contentsOfFile: "agy.pid", encoding: .utf8)
+    check(saved == "working\n" + inner)
+    check(hooks().isEmpty)
+    try send("done", ["hookEventName":"Stop"], env: pane, args: ["ordinary","--prompt","/opt/pdf2md all2md agy","agy"])
+    check(hooks().map(\.light) == [.done])
+    let logs = try String(contentsOfFile: log, encoding: .utf8)
+    check(!logs.contains(canary) && !logs.contains(id) && !logs.contains(home + "/.gemini/"))
+    try send("end")
+    print("routing/allow/variants=4 lock/absent/ages2+15/stop/ancestry/firstPID/ordinaryCLI/redaction=ok")
 }

@@ -65,11 +65,15 @@ struct Session {
 
 // Older hooks could leave an Antigravity file for a structured chat. Check only
 // existence, never open a database or log its name. New structured events write nothing.
+private var knownOrcaConversations = Set<String>()
 private func hasOrcaConversation(_ id: String) -> Bool {
+    if knownOrcaConversations.contains(id) { return true }
     let root = home + "/Library/Application Support/orca/agy-sessions"
     let fm = FileManager.default
     guard let folders = try? fm.contentsOfDirectory(atPath: root) else { return false }
-    return folders.contains { fm.fileExists(atPath: "\(root)/\($0)/conversations/\(id).db") }
+    let exists = folders.contains { fm.fileExists(atPath: "\(root)/\($0)/conversations/\(id).db") }
+    if exists { knownOrcaConversations.insert(id) }
+    return exists
 }
 
 func readSessions(includeLegacy: Bool) -> [Session] {
@@ -88,20 +92,31 @@ func readSessions(includeLegacy: Bool) -> [Session] {
             let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
             var light = Light(word: lines.first ?? "")
             if light == .idle { continue }
+            let target = targets.first { !$0.arg.isEmpty && name.hasPrefix($0.arg + "-") } ?? targets[0]
+            // Antigravity keeps empty presence/*.lock files for top-level chats, omits them for internal subagents,
+            // and deletes conversations/<sid>.db when the user deletes a conversation from UI.
+            if !target.antigravityHomes.isEmpty {
+                let rawID = String(name.dropFirst(target.arg.count + 1))
+                if let h = target.antigravityHomes.first(where: { fm.fileExists(atPath: "\($0)/conversations/\(rawID).db") }) {
+                    var isDir: ObjCBool = false
+                    if now.timeIntervalSince(mtime) > 2,
+                       fm.fileExists(atPath: "\(h)/presence", isDirectory: &isDir), isDir.boolValue,
+                       !fm.fileExists(atPath: "\(h)/presence/\(rawID).lock") {
+                        try? fm.removeItem(atPath: path)
+                        lumenLog("subagent session cleared")
+                        continue
+                    }
+                } else if hasOrcaConversation(rawID) {
+                    continue
+                } else if light != .done, now.timeIntervalSince(mtime) > conversationGraceSeconds {
+                    try? fm.removeItem(atPath: path)
+                    lumenLog("conversation deleted, session cleared")
+                    continue
+                }
+            }
             if lines.count > 1, let pid = pid_t(lines[1]), kill(pid, 0) != 0, errno == ESRCH {
                 try? fm.removeItem(atPath: path)
-                lumenLog("session cleared, its process has gone: \(name)")
-                continue
-            }
-            let target = targets.first { !$0.arg.isEmpty && name.hasPrefix($0.arg + "-") } ?? targets[0]
-            // Antigravity keeps empty presence/*.lock files forever and omits them in CLI/subagents, so check
-            // the conversation .db across all variants instead: missing means the user deleted the conversation.
-            if light != .done, !target.conversationDirs.isEmpty,
-               now.timeIntervalSince(mtime) > conversationGraceSeconds,
-               !target.conversationDirs.contains(where: { fm.fileExists(atPath: "\($0)/\(name.dropFirst(target.arg.count + 1)).db") }) {
-                if hasOrcaConversation(String(name.dropFirst(target.arg.count + 1))) { continue }
-                try? fm.removeItem(atPath: path)
-                lumenLog("conversation deleted, session cleared")
+                lumenLog("session cleared, its process has gone")
                 continue
             }
             if now.timeIntervalSince(mtime) > (light == .attention ? attentionStaleSeconds : staleSeconds) {
@@ -496,7 +511,7 @@ struct AgentTarget {
     var apps: [String] = []
     var folderMeansInstalled = true
     var needsTrust = false                   // the agent skips new hooks until the user approves them there
-    var conversationDirs: [String] = []      // Antigravity: "<sid>.db" per conversation; deleted from UI removes it
+    var antigravityHomes: [String] = []      // Antigravity ~/.gemini/<variant> roots: .db tracks deletion, presence/*.lock marks top-level chats
     var note: String? = nil
 
     enum Status { case absent, off, lumen, legacy, broken }
@@ -550,8 +565,8 @@ let targets = [
                          ("PreToolUse", "attention", "ask_question"),
                          ("PostToolUse", "working", "*"), ("Stop", "done", nil)],
                 namedGroup: "agent-lumen", commands: ["agy"], apps: ["Antigravity"], folderMeansInstalled: false,
-                conversationDirs: ["antigravity", "antigravity-cli", "antigravity-acp", "antigravity-ide"]
-                    .map { home + "/.gemini/\($0)/conversations" }),
+                antigravityHomes: ["antigravity", "antigravity-cli", "antigravity-acp", "antigravity-ide"]
+                    .map { home + "/.gemini/\($0)" }),
     AgentTarget(name: "Qoder", configDir: home + "/.qoder", settings: home + "/.qoder/settings.json", arg: "qoder",
                 events: [("UserPromptSubmit", "working", nil), ("PostToolUse", "working", nil),
                          ("PermissionRequest", "attention", nil), ("Notification", "attention", "permission_prompt"),
@@ -836,7 +851,7 @@ func refreshInstalledHooks() {
             try setHooks(t, install: true)
             lumenLog("\(t.name): hooks updated")
         } catch {
-            lumenLog("\(t.name): hooks not updated, \(error)")
+            lumenLog("\(t.name): hooks not updated")
         }
     }
 }
@@ -965,7 +980,14 @@ struct DoneWatch {
     private var backSince: Date?                     // first input after it appeared
 
     // delay in seconds; below zero means it never turns off on its own
-    mutating func stillOn(newest: Date?, delay: Double, idleFor: TimeInterval, now: Date = Date()) -> Bool {
+    mutating func stillOn(newest: Date?, delay: Double, idleFor: TimeInterval, now: Date = Date(), fromAppearance: Bool = false) -> Bool {
+        if let prev = shown?.stamp, (newest ?? .distantPast) < prev {
+            // that finished session started another turn or closed: don't fall back to an older done file
+            seenThrough = max(seenThrough, prev)
+            shown = nil
+            backSince = nil
+            return false
+        }
         guard let newest, newest > seenThrough else {
             shown = nil
             backSince = nil
@@ -976,12 +998,89 @@ struct DoneWatch {
             backSince = nil
         }
         if delay < 0 { return true }
+        if fromAppearance { backSince = shown?.at }
         if backSince == nil, let shown, now.addingTimeInterval(-idleFor) > shown.at { backSince = now }
         if let backSince, now.timeIntervalSince(backSince) >= delay {
             seenThrough = newest
             return false
         }
         return true
+    }
+}
+
+// Compute one decision for all outputs. The hardware and windows only apply it.
+struct LightCoordinator {
+    var screen = DoneWatch()
+    var keyboard = DoneWatch()
+    private var latest: Date?
+    private(set) var menu = Light.idle
+    private(set) var glow = Light.idle
+    private(set) var top = Light.idle
+    private(set) var keys = Light.idle
+
+    mutating func baseline(_ sessions: [Session], now: Date = Date()) {
+        if let stamp = sessions.filter({ $0.light == .done }).map(\.changed).max(),
+           now.timeIntervalSince(stamp) > 5 {
+            screen.seenThrough = stamp
+            keyboard.seenThrough = stamp
+        }
+    }
+
+    mutating func dismiss(keyboardOnly: Bool) {
+        guard let latest else { return }
+        if keyboardOnly { keyboard.seenThrough = max(latest, keyboard.seenThrough) }
+        else { screen.seenThrough = max(latest, screen.seenThrough) }
+    }
+
+    static func delay(_ seconds: Double, other: Double, parallel: Bool) -> Double {
+        guard parallel else { return seconds }
+        if seconds == 0 { return 3 }
+        return seconds < 0 ? (other > 0 ? other : 8) : seconds
+    }
+
+    mutating func update(_ sessions: [Session], defaults: UserDefaults, hasScreen: Bool, hasKeyboard: Bool,
+                         idleFor: TimeInterval, now: Date = Date()) {
+        let stamp = sessions.filter { $0.light == .done }.map(\.changed).max()
+        // Retire a vanished completion even while blue covers it or an output is disconnected.
+        if let old = latest, (stamp ?? .distantPast) < old {
+            screen.seenThrough = max(screen.seenThrough, old)
+            keyboard.seenThrough = max(keyboard.seenThrough, old)
+        }
+        latest = stamp
+        let attention = sessions.contains { $0.light == .attention }
+        let working = sessions.contains { $0.light == .working }
+        let allKeys = defaults.bool(forKey: "keyboardKeysBreathe")
+        let showScreen = hasScreen && defaults.bool(forKey: "glowDone")
+        let showKeyboard = hasKeyboard && (allKeys || defaults.bool(forKey: "keyboardDone"))
+        let menuOnly = !showScreen && !showKeyboard
+        let sd = defaults.double(forKey: "doneScreenDelay")
+        let kd = defaults.double(forKey: "doneKeyboardDelay")
+        let menuLimit = menuOnly && sd < 0
+        let screenBlue = attention && defaults.bool(forKey: "glowAttention")
+        let keyboardBlue = attention && (allKeys || defaults.bool(forKey: "keyboardAttention"))
+        // Do not replay a completed notice when a previously unavailable output returns.
+        if let stamp {
+            if !showScreen && !menuOnly { screen.seenThrough = max(screen.seenThrough, stamp) }
+            if !showKeyboard { keyboard.seenThrough = max(keyboard.seenThrough, stamp) }
+        }
+        let screenGreen = (showScreen || menuOnly) && !(menuOnly ? attention : screenBlue)
+            && screen.stillOn(newest: stamp, delay: menuLimit ? 8 : Self.delay(sd, other: kd, parallel: working),
+                              idleFor: idleFor, now: now, fromAppearance: menuLimit)
+        let keyGreen = showKeyboard && !keyboardBlue
+            && keyboard.stillOn(newest: stamp, delay: Self.delay(kd, other: sd, parallel: working),
+                                idleFor: idleFor, now: now)
+
+        func select(_ blue: Bool, _ green: Bool, _ orange: Bool) -> Light {
+            if blue { return .attention }
+            if green { return .done }
+            return orange ? .working : .idle
+        }
+        glow = hasScreen ? select(screenBlue, showScreen && screenGreen, working && defaults.bool(forKey: "glowWorking")) : .idle
+        top = hasKeyboard ? select(attention && defaults.bool(forKey: "keyboardAttention"),
+                                   keyGreen && defaults.bool(forKey: "keyboardDone"),
+                                   working && defaults.bool(forKey: "keyboardWorking")) : .idle
+        keys = hasKeyboard && allKeys ? select(attention, keyGreen, working) : top
+        menu = select(attention, screenGreen || keyGreen, working)
     }
 }
 
@@ -1662,6 +1761,10 @@ struct FlowRow: Layout {
     }
 }
 
+let completionHelp = L(
+    "你回来操作后，屏幕和键盘分别计时。绿灯都灭后，菜单栏恢复三色空闲。还有任务时，绿灯结束后恢复橙色。并行时「立即」显示 3 秒，「不关闭」沿用另一端的 8 秒或 30 秒，未设定时用 8 秒。只有菜单栏能亮绿时，若屏幕设为「不关闭」，图标从亮起算 8 秒后恢复。",
+    "Screen and keyboard timers start independently when you return. Once green ends, the icon returns to idle or orange if work continues. During parallel work, At once gives 3 seconds and Never uses the other timer’s 8 or 30 seconds, defaulting to 8. If only the icon can show green and the screen is set to Never, green lasts 8 seconds from appearance.")
+
 struct PanelContent: View {
     @ObservedObject var model: PanelModel
     let styles: [GlowStyle]
@@ -1767,12 +1870,10 @@ struct PanelContent: View {
     private var doneDelays: some View {
         VStack(alignment: .leading, spacing: 10) {
             doneDelay(L("屏幕绿光自动关闭", "Turn off screen glow"),
-                      info: L("你离开电脑期间，绿光保持显示。你回到电脑前、操作鼠标或键盘后，按所选时间关闭。\n仅作用于屏幕。菜单栏图标保持绿色，直到下一项任务开始。",
-                              "While you are away the glow stays on. Once you use the mouse or keyboard again, it turns off after the chosen time.\nScreen only: the menu bar icon stays green until the next task starts."),
+                      info: completionHelp,
                       key: "doneScreenDelay", isOn: model.doneOnScreen, turnOff: .dismissDone)
             doneDelay(L("键盘绿光自动关闭", "Turn off keyboard light"),
-                      info: L("你离开电脑期间，键盘绿光保持显示。你回到电脑前、操作鼠标或键盘后，按所选时间关闭。\n关闭后，键盘恢复未执行任务时的灯效。菜单栏图标保持绿色，直到下一项任务开始。",
-                              "While you are away the keyboard stays green. Once you use the mouse or keyboard again, it turns off after the chosen time.\nThe keyboard then goes back to its look between tasks. The menu bar icon stays green until the next task starts."),
+                      info: completionHelp,
                       key: "doneKeyboardDelay", isOn: model.doneOnKeyboard, turnOff: .dismissKeyboardDone)
         }
     }
@@ -1850,7 +1951,7 @@ struct PanelContent: View {
                 } label: {
                     Text(title).font(.system(size: 12))
                         .foregroundColor(selected ? Ink.text : Ink.muted)
-                        .padding(.horizontal, 9).padding(.vertical, 4)
+                        .fixedSize().padding(.horizontal, chinese ? 9 : 6).padding(.vertical, 4)
                         .background(RoundedRectangle(cornerRadius: 6).fill(selected ? Ink.cardOn : .clear)
                             .shadow(color: selected ? Ink.shadow : .clear, radius: 1, y: 0.5))
                         .contentShape(Rectangle())
@@ -2100,9 +2201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var fadeStart: CFTimeInterval?   // the screen glow is fading out
     private var keyboardState: Light?   // what the keyboard was last told
     private var keyboardLive = KeyboardLive()
-    // green on the screen and on the keyboard each go dark on their own timer; the menu bar keeps it
-    private var screenDone = DoneWatch()
-    private var keyboardDone = DoneWatch()
+    private var lights = LightCoordinator()
     private var sliderPreview: (light: Light, until: Date)?
     private var animTimer: Timer?
     private let defaults = UserDefaults.standard
@@ -2116,7 +2215,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     // every state breathes in its own colour; each has an on/off switch and a strength slider.
     // strength = brightness at the top of the breath, from a faint glow (0.22) to full (1.0)
-    private let styles = [
+    private let styles = AppDelegate.panelStyles
+    static let panelStyles = [
         GlowStyle(light: .attention, help: L("AI 助手正在等你批准操作或回答问题。\n蓝色呼吸灯，周期 1.2 秒。",
                                              "The agent is waiting for your approval or an answer.\nBlue, breathing every 1.2 s."),
                   onKey: "glowAttention", keyboardKey: "keyboardAttention", levelKey: "levelAttention", period: 1.2),
@@ -2130,7 +2230,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let minLevel = 0.22
     private let maxLevel = 1.0
     // how long the screen keeps green after you are back: 0 = at once, -1 = until the next task
-    private let doneDelays: [(seconds: Double, title: String)] = [
+    private let doneDelays = AppDelegate.panelDelays
+    static let panelDelays: [(seconds: Double, title: String)] = [
         (0, L("立即", "At once")),
         (8, L("8 秒后", "8 s")),
         (30, L("30 秒后", "30 s")),
@@ -2173,6 +2274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         keyboardSettings.start()
         refreshLoginItem()
         refreshInstalledHooks()
+        lights.baseline(currentSessions())
         tick()
         // .common: keep polling and animating while the menu is open
         let poll = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
@@ -2217,21 +2319,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private var legacyHooksInUse: Bool { agentStatuses().contains(.legacy) }
 
-    // the most urgent state among those switched on for a place (screen or keyboard)
-    private func strongest(_ allowed: (GlowStyle) -> Bool) -> Light? {
-        sessions.map(\.light).filter { l in style(l).map(allowed) ?? false }.max()
-    }
-
     private func syncKeyboard(force: Bool = false) {
-        let topBusy = strongest { $0.light > .done && self.defaults.bool(forKey: $0.keyboardKey) }
-        let allBusy = defaults.bool(forKey: "keyboardKeysBreathe") ? strongest { $0.light > .done } : nil
-        let doneOn = (topBusy == nil || (defaults.bool(forKey: "keyboardKeysBreathe") && allBusy == nil)) ? doneOnKeyboard() : false
-        let want = topBusy ?? (doneOn && defaults.bool(forKey: "keyboardDone") && newestDone != nil ? .done : .idle)
-        var live = KeyboardLive(light: want, compose: false, kana: true)   // keys and ring dark
+        let want = lights.top
+        var live = KeyboardLive(light: want, compose: false, kana: true)
         if defaults.bool(forKey: "keyboardKeysBreathe") {
-            // they show the most urgent state even when its top lights are off
-            let top = allBusy ?? (doneOn && newestDone != nil ? .done : .idle)
-            live = KeyboardLive(light: top, compose: true, kana: style(top).map { defaults.bool(forKey: $0.keyboardKey) } ?? true)
+            live = KeyboardLive(light: lights.keys, compose: true,
+                                kana: style(lights.keys).map { defaults.bool(forKey: $0.keyboardKey) } ?? true)
         }
         guard force || want != keyboardState || live != keyboardLive else { return }
         keyboardState = want
@@ -2242,22 +2335,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         keyboard.show(want, live: live)
         if force { keyboard.apply() }
-    }
-
-    private var newestDone: Date? { sessions.filter { $0.light == .done }.map(\.changed).max() }
-
-    private func doneOnScreen() -> Bool {
-        let before = screenDone.seenThrough
-        let on = screenDone.stillOn(newest: newestDone, delay: defaults.double(forKey: "doneScreenDelay"), idleFor: secondsSinceInput())
-        if screenDone.seenThrough != before { lumenLog("screen: done seen, green glow off") }
-        return on
-    }
-
-    private func doneOnKeyboard() -> Bool {
-        let before = keyboardDone.seenThrough
-        let on = keyboardDone.stillOn(newest: newestDone, delay: defaults.double(forKey: "doneKeyboardDelay"), idleFor: secondsSinceInput())
-        if keyboardDone.seenThrough != before { lumenLog("keyboard: done seen, green light off") }
-        return on
     }
 
     private func buildWindows() {
@@ -2286,20 +2363,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return orca.sessions(enabled: OrcaMonitor.enabled(in: defaults), hooks: hooks)
     }
 
-    private func tick() {
+    private func tick(forceKeyboard: Bool = false) {
         iconView.followBar()
         sessions = currentSessions()
         // the first report from an agent proves the user has approved its hooks there
         for t in targets where t.needsTrust && sessions.contains(where: { $0.agent == t.name }) {
             defaults.set(true, forKey: "hooksReported.\(t.arg)")
         }
-        state = sessions.map(\.light).max() ?? .idle
+        lights.update(sessions, defaults: defaults, hasScreen: !windows.isEmpty,
+                      hasKeyboard: !keyboard.names.isEmpty, idleFor: secondsSinceInput())
+        syncKeyboard(force: forceKeyboard)
+        updateGlow()
+        state = lights.menu
         if state != shownState {
             shownState = state
             iconView.show(state)
         }
-        syncKeyboard()
-        updateGlow()
         updateAnimating()
         if popover.isShown { refreshPanel() }
     }
@@ -2312,8 +2391,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         } else if let p = sliderPreview {
             want = p.light
         } else {
-            let busy = strongest { $0.light > .done && self.defaults.bool(forKey: $0.onKey) }
-            want = busy ?? (doneOnScreen() && defaults.bool(forKey: "glowDone") && newestDone != nil ? .done : nil)
+            want = lights.glow == .idle ? nil : lights.glow
         }
         if want == nil, glow != nil {
             // fade out instead of switching off at once
@@ -2433,12 +2511,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             updateGlow()
             updateAnimating()
             keyboardSettings.send()
-        } else if key == "keyboardKeysBreathe" {
-            keyboardSettings.send(force: true)
-            syncKeyboard(force: true)
-        } else if styles.contains(where: { $0.keyboardKey == key }) {
-            sessions = currentSessions()
-            syncKeyboard(force: true)
+        } else if key == "keyboardKeysBreathe" || styles.contains(where: { $0.keyboardKey == key }) {
+            if key == "keyboardKeysBreathe" { keyboardSettings.send(force: true) }
+            tick(forceKeyboard: true)
         } else {
             tick()
         }
@@ -2447,10 +2522,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func perform(_ action: PanelAction) {
         switch action {
         case .dismissDone:
-            if let newest = newestDone { screenDone.seenThrough = newest }
+            lights.dismiss(keyboardOnly: false)
             tick()
         case .dismissKeyboardDone:
-            if let newest = newestDone { keyboardDone.seenThrough = newest }
+            lights.dismiss(keyboardOnly: true)
             tick()
         case .fitToContent:
             fitPanel()
@@ -2468,7 +2543,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 if install { defaults.removeObject(forKey: "hooksReported.\(t.arg)") }
             } catch {
                 failedAgents.insert(i)
-                lumenLog("\(t.name): \(error)")
+                lumenLog("\(t.name): hook settings could not be saved")
             }
             statusCache = nil
             refreshPanel()

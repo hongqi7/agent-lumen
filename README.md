@@ -33,11 +33,11 @@ A glow around your screen edge, and on your NuPhy keyboard, that tells you what 
 - **发光的显示器**：连接两台及以上显示器时，面板中列出每台显示器，点按钮分别选择是否发光，对三种状态统一生效。设置按显示器记录，拔掉再接上、重启电脑后保持不变；新接入的显示器默认发光。
 - **亮度**：每种状态各有一个亮度。拖动滑块时，预览和屏幕边缘立即按新亮度显示；键盘通过 USB 有线连接时同步调整。
 - **屏幕绿光自动关闭**：你离开电脑期间，绿光保持显示。你回到电脑前、操作鼠标或键盘后，按所选时间关闭，可选「立即」「8 秒后」「30 秒后」「不关闭」，默认 8 秒后。之后如有其他会话完成，绿光重新显示。绿光显示期间，这一项旁边有「立即关闭」按钮。
-- **键盘绿光自动关闭**：规则和选项与屏幕相同，两者各自计时，默认「不关闭」。关闭后键盘恢复未执行任务时的灯效。菜单栏图标不受这两项影响，保持绿色直到下一项任务开始。
+- **键盘绿光自动关闭**：规则和选项与屏幕相同，两者各自计时，默认「不关闭」。关闭后键盘恢复未执行任务时的灯效。当屏幕和键盘的绿光都关闭后（未连键盘时仅看屏幕），菜单栏图标恢复三色空闲状态。
   - 判断你是否在电脑前，只读取系统记录的「距上次操作的秒数」，不需要额外权限，不读取按键内容。
 - **外观**：设置面板默认跟随系统，macOS 切换浅色或深色（夜间）外观时自动跟着变；也可用面板底部「外观」的三个按钮固定为浅色或深色。只影响设置面板，不影响屏幕边缘发光、键盘灯和菜单栏图标。
 - **AI 助手**：面板中的这一行显示已接入的工具，点开后可用开关逐个接入或断开。开关后不用重启 App；使用钩子的会话需重新打开后生效。没装的工具折叠在底部。
-- **多个会话、多个助手同时运行**：显示其中优先级最高的状态，顺序为 待确认 > 执行中 > 已完成。
+- **并行任务**：待确认的蓝灯优先。有任务先完成时，绿灯暂时盖过橙灯，结束后仍在执行则恢复橙色。你回来操作后，屏幕和键盘各自计时。并行时「立即」显示 3 秒，「不关闭」沿用另一端的 8 秒或 30 秒，未设定时用 8 秒。仅菜单栏能显示完成时，按屏幕时长计时，若屏幕选「不关闭」，则从亮起算 8 秒后恢复。
 - 屏幕边缘的灯光**不拦截鼠标点击**，在多块屏幕、全屏应用中都会显示。
 - 灵光在本机处理状态，不上传数据。开启 Orca 后会增加定时查询开销。
 
@@ -56,7 +56,9 @@ A glow around your screen edge, and on your NuPhy keyboard, that tells you what 
 
 Codex、Gemini CLI、Qoder、ZCode 是 v1.9.0 新增的，按各工具的官方文档接入，尚未逐一实机验证。如果某个工具的灯不亮，欢迎提 Issue。
 
-这些工具都有「钩子」（hook）机制：在你发送消息、调用完一个工具、请求权限、完成一轮回复时，各运行一条命令。Agent Lumen 添加的就是这几条命令，它们只往 `~/.agent-lumen/sessions/` 写入一个表示状态的单词，不保存对话内容。
+这些工具都有「钩子」（hook）机制：在你发送消息、调用完一个工具、请求权限、完成一轮回复时，各运行一条命令。Agent Lumen 添加的就是这几条命令，它们在 `~/.agent-lumen/sessions/` 中按会话记录状态，部分工具还会记录进程号以便退出时清理，不保存对话内容。
+
+反重力会过滤可识别的内部子任务、批量转录和桌面工具派生的命令行任务。若当前版本使用在线标记目录，灵光会检查对应会话的锁文件。普通终端会话仍走原工具的钩子。缺少会话编号时，诊断日志只记原因，不保存输入内容。
 
 ### Orca（可选，默认关闭）
 
@@ -140,15 +142,17 @@ You hand a task to Claude Code, Codex, Gemini CLI or another agent and switch to
 The menu bar icon (a monitor with a glowing ring inside, which takes the state's colour; its screen is black on a light bar and see-through on a dark or coloured one), the screen glow and a NuPhy keyboard flashed with [nuphy-air60-v2-claude-light](https://github.com/hongqi7/nuphy-air60-v2-claude-light) all use the same breathing curve and timing.
 
 - Each colour has an on/off switch and a stepless brightness slider (drag to preview).
-- Green goes away once you've seen it: if you're away when a task finishes, the screen stays green until you're back; after you touch the mouse or keyboard it fades out 8 seconds later (or at once, after 30 seconds, or never: your choice in the panel). The keyboard has the same choice on its own timer, set to never by default. The menu bar stays green until the next task. Presence is read from the system idle time only, never from keystrokes.
+- Green goes away once you've seen it: if you're away when a task finishes, the screen stays green until you're back; after you touch the mouse or keyboard it fades out 8 seconds later (or at once, after 30 seconds, or never: your choice in the panel). The keyboard has the same choice on its own timer, set to never by default. Once both screen and keyboard green lights are off (or screen alone when no keyboard is connected), the menu bar icon returns to idle. Presence is read from the system idle time only, never from keystrokes.
 - The settings panel follows the system's light or dark appearance, or can be pinned to either.
 - With two or more displays, choose which of them glow; the choice is remembered per display.
 - Choose per state whether it shows on the screen edges and the keyboard's top lights (the top left strip on a Halo65 V2, the side lights on an Air60 V2). A third tile controls the keys and the halo ring, shared by all three states: with Halo65 V2 firmware from 2026-11-04 on, off means dark and switches right away over Bluetooth too (connect over USB once first); older firmware applies it over USB and shows the keyboard's own key effect when off. Click the menu bar icon to open the settings panel.
 - The AI agents row opens a page with a switch for each agent, so you choose which ones to connect.
-- Several sessions and agents at once: the most urgent wins (blue > orange > green).
+- Blue takes priority. When one of several tasks finishes, green briefly takes priority over orange. Each timer starts after you return. During parallel work, At once gives 3 seconds and Never uses the other timer’s 8 or 30 seconds, defaulting to 8. Orange resumes if work continues. With only the menu icon available, the screen timer applies. For Never, the icon clears 8 seconds after appearing.
 - The glow is click-through and shows on every display and over full-screen apps. Lumen processes state locally and uploads nothing. Optional Orca polling adds some CPU work.
 
-**Supported agents:** Claude Code (`~/.claude/settings.json`), Codex (`~/.codex/hooks.json`; trust the hooks once with `/hooks` or Settings → Hooks in the desktop app), Gemini CLI (`~/.gemini/settings.json`), Antigravity (`~/.gemini/config/hooks.json`), Qoder (`~/.qoder/settings.json`), WorkBuddy (`~/.workbuddy/settings.json`), Devin local sessions (`~/.config/devin/config.json`; answer Devin's workspace trust prompt), ZCode (`~/.zcode/cli/config.json`; connecting turns on its hooks setting, and disconnecting leaves it on). Codex, Gemini CLI, Qoder and ZCode are new in v1.9.0: built from their official docs and not yet tested on each one. Agent Lumen adds a few hook commands that write a single word to `~/.agent-lumen/sessions/`.
+**Supported agents:** Claude Code (`~/.claude/settings.json`), Codex (`~/.codex/hooks.json`; trust the hooks once with `/hooks` or Settings → Hooks in the desktop app), Gemini CLI (`~/.gemini/settings.json`), Antigravity (`~/.gemini/config/hooks.json`), Qoder (`~/.qoder/settings.json`), WorkBuddy (`~/.workbuddy/settings.json`), Devin local sessions (`~/.config/devin/config.json`; answer Devin's workspace trust prompt), ZCode (`~/.zcode/cli/config.json`; connecting turns on its hooks setting, and disconnecting leaves it on). Codex, Gemini CLI, Qoder and ZCode are new in v1.9.0: built from their official docs and not yet tested on each one. Agent Lumen adds a few hook commands that record the session state in `~/.agent-lumen/sessions/`, plus a process ID for cleanup when needed. They do not save conversation content.
+
+Antigravity hooks filter identifiable internal subtasks, batch conversions and CLI workers launched by desktop tools. Lumen checks the session lock when the variant uses a presence directory. Regular terminal sessions still use their own hooks. Missing session IDs produce a generic diagnostic without the input payload.
 
 ### Orca (optional, off by default)
 
