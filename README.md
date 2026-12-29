@@ -36,10 +36,10 @@ A glow around your screen edge, and on your NuPhy keyboard, that tells you what 
 - **键盘绿光自动关闭**：规则和选项与屏幕相同，两者各自计时，默认「不关闭」。关闭后键盘恢复未执行任务时的灯效。菜单栏图标不受这两项影响，保持绿色直到下一项任务开始。
   - 判断你是否在电脑前，只读取系统记录的「距上次操作的秒数」，不需要额外权限，不读取按键内容。
 - **外观**：设置面板默认跟随系统，macOS 切换浅色或深色（夜间）外观时自动跟着变；也可用面板底部「外观」的三个按钮固定为浅色或深色。只影响设置面板，不影响屏幕边缘发光、键盘灯和菜单栏图标。
-- **AI 助手**：面板中的这一行显示已接入的工具，点开后可用开关逐个接入或断开。开关后不用重启 App；已打开的会话需重新打开后生效。没装的工具折叠在底部。
+- **AI 助手**：面板中的这一行显示已接入的工具，点开后可用开关逐个接入或断开。开关后不用重启 App；使用钩子的会话需重新打开后生效。没装的工具折叠在底部。
 - **多个会话、多个助手同时运行**：显示其中优先级最高的状态，顺序为 待确认 > 执行中 > 已完成。
 - 屏幕边缘的灯光**不拦截鼠标点击**，在多块屏幕、全屏应用中都会显示。
-- 资源占用很低：只在有灯光变化时刷新，实测 CPU 约 1%。不联网，不收集任何数据。
+- 灵光在本机处理状态，不上传数据。开启 Orca 后会增加定时查询开销。
 
 ## 支持的 AI 工具
 
@@ -57,6 +57,15 @@ A glow around your screen edge, and on your NuPhy keyboard, that tells you what 
 Codex、Gemini CLI、Qoder、ZCode 是 v1.9.0 新增的，按各工具的官方文档接入，尚未逐一实机验证。如果某个工具的灯不亮，欢迎提 Issue。
 
 这些工具都有「钩子」（hook）机制：在你发送消息、调用完一个工具、请求权限、完成一轮回复时，各运行一条命令。Agent Lumen 添加的就是这几条命令，它们只往 `~/.agent-lumen/sessions/` 写入一个表示状态的单词，不保存对话内容。
+
+### Orca（可选，默认关闭）
+
+在「AI 助手」中单独开启 Orca。开关会记住你的选择，下面一行显示现在能否读取。无需安装钩子或重开对话。灵光只从正在运行的 Orca 应用包中找命令行工具，不会启动 Orca。关闭开关或退出 Orca 后，灵光会在下一次刷新时清除这部分状态。
+
+- 本机核对版本为 Orca 1.4.326。只看本地 Git 工作区中独立的 Codex 和 Antigravity 原生项目主对话。排除已归档、子工作区、Bot、派工子会话、命令行创建及可识别的自动化。终端窗格仍由上表八种钩子处理。列表无法可靠区分 ACP 与 App-Server，也无法保证识别伪装成普通主对话的自动化。
+- 执行中为橙色。仅在看到执行后又收到明确成功时亮绿灯，历史完成、取消、中断、消失和缺少成功标记都不会触发。尚未核实原生人工审批字段，原生等待或阻塞不亮蓝灯。钩子的审批提示照常工作。只有工具和完整会话 UUID 都相同时才优先用钩子，实测未发现共同 ID，双报仍有可能。
+- 只读调用 `worktree ps --json`，同一时间最多一次，执行中约每秒一次，空闲约每 3 秒一次，另有最长约 0.5 秒的刷新间隔。短任务可能错过。查询 1.5 秒超时，失败后按 2、4、8、16、30 秒重试，连续两次失败清除状态。
+- 命令返回内容可能包含路径、提示词和回复。灵光只在内存中解析，保留匹配标识、状态和时间，不记录原文，不写 Orca 会话文件，不修改 Orca 设置或数据库。
 
 ## 安装
 
@@ -136,9 +145,18 @@ The menu bar icon (a monitor with a glowing ring inside, which takes the state's
 - Choose per state whether it shows on the screen edges and the keyboard's top lights (the top left strip on a Halo65 V2, the side lights on an Air60 V2). A third tile controls the keys and the halo ring, shared by all three states: with Halo65 V2 firmware from 2026-11-04 on, off means dark and switches right away over Bluetooth too (connect over USB once first); older firmware applies it over USB and shows the keyboard's own key effect when off. Click the menu bar icon to open the settings panel.
 - The AI agents row opens a page with a switch for each agent, so you choose which ones to connect.
 - Several sessions and agents at once: the most urgent wins (blue > orange > green).
-- The glow is click-through and shows on every display and over full-screen apps. About 1% CPU, no network access, no data collection.
+- The glow is click-through and shows on every display and over full-screen apps. Lumen processes state locally and uploads nothing. Optional Orca polling adds some CPU work.
 
 **Supported agents:** Claude Code (`~/.claude/settings.json`), Codex (`~/.codex/hooks.json`; trust the hooks once with `/hooks` or Settings → Hooks in the desktop app), Gemini CLI (`~/.gemini/settings.json`), Antigravity (`~/.gemini/config/hooks.json`), Qoder (`~/.qoder/settings.json`), WorkBuddy (`~/.workbuddy/settings.json`), Devin local sessions (`~/.config/devin/config.json`; answer Devin's workspace trust prompt), ZCode (`~/.zcode/cli/config.json`; connecting turns on its hooks setting, and disconnecting leaves it on). Codex, Gemini CLI, Qoder and ZCode are new in v1.9.0: built from their official docs and not yet tested on each one. Agent Lumen adds a few hook commands that write a single word to `~/.agent-lumen/sessions/`.
+
+### Orca (optional, off by default)
+
+Enable Orca separately in **AI agents**. The switch remembers your preference and the subtitle shows availability. Lumen locates the CLI inside the running app. It never opens Orca or installs hooks for it. Turning monitoring off or quitting Orca clears its state on the next refresh.
+
+- Checked with Orca 1.4.326. Coverage is limited to standalone native Codex and Antigravity chats in local Git workspaces. Archived, child, Bot and CLI-created workspaces, child agents and identifiable automation are excluded. Automation indistinguishable from a regular chat can still appear. The list does not establish separate ACP or App-Server coverage. Terminal panes keep using the eight hook integrations.
+- Working turns glow orange. Only explicit success after observed work triggers green. History, interruptions, cancellation, disappearance and missing outcomes do not. Native approval signals are unverified, so waiting and blocked states never turn blue. Hook approvals still work. A hook wins only on an exact provider and full session UUID match. No common IDs were observed locally, so duplicate reports remain possible.
+- Read-only `worktree ps --json` runs one query at a time, about every second while active or every three seconds when idle, plus up to half a second for refresh. Short turns can be missed. Queries time out after 1.5 seconds. Retries back off to 2, 4, 8, 16 and then 30 seconds. Two consecutive failures clear the snapshot.
+- CLI output may contain paths, prompts and replies. Lumen parses it in memory, retaining only matching keys, states and times. It logs no payload, writes no Orca session files and leaves Orca settings and databases untouched.
 
 **Install:** download the zip from [Releases](https://github.com/hongqi7/agent-lumen/releases/latest), unzip and move **Agent Lumen.app** to Applications. The app is not notarized, so the first time **right-click → Open → Open** (or run `xattr -dr com.apple.quarantine "/Applications/Agent Lumen.app"`). On first launch it offers to connect the agents it finds and backs up each settings file first. Only the `hooks` section is rewritten: everything else in the file, including key order and comments, stays as it was, and a settings file that is a symlink stays one. Restart sessions that were already open. macOS 13+, Apple silicon and Intel.
 
